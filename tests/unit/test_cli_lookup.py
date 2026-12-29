@@ -504,13 +504,24 @@ def test_index_target_indexes_an_existing_folder_and_reports_summary(
         languages=["Python"],
         head_sha="a1b2c3",
         changed_files=1,
+        full_rebuild=False,
     )
-    monkeypatch.setattr(repos_module, "_run_pipeline", lambda *_args, **_kwargs: result)
+    received: list[tuple[Any, ...]] = []
+
+    def run_pipeline(*args: Any, **_kwargs: Any) -> IndexResult:
+        received.append(args)
+        return result
+
+    monkeypatch.setattr(repos_module, "_run_pipeline", run_pipeline)
     state = SimpleNamespace(metadata=metadata, data_dir=tmp_path / "data")
     out = Console(file=io.StringIO(), force_terminal=False, width=120)
 
     returned = repos_module.index_target(state, str(folder), out=out)
     assert returned is record
+    assert received[0][1:5] == (str(folder), None, None, False)
+    rendered = out.file.getvalue()
+    assert "demo" in rendered
+    assert "changed" in rendered
 
 
 def test_index_target_rejects_unknown_target(
@@ -549,32 +560,40 @@ def test_index_target_supports_snapshot_ref_and_removes_replaced_snapshot(
     snapshot.mkdir()
     old_snapshot = tmp_path / "old-snapshot"
     old_snapshot.mkdir()
-    record = _repo("repo-id", "demo", snapshot)
+    record = _repo("repo-id", "demo@main", old_snapshot)
     metadata = SimpleNamespace(
-        list_repos=lambda: [],
+        list_repos=lambda: [record],
         get_repo=lambda repo_id: record if repo_id == "repo-id" else None,
     )
     state = SimpleNamespace(metadata=metadata, data_dir=tmp_path / "data")
     result = IndexResult(
         repo_id="repo-id",
-        name="demo",
+        name="demo@main",
         num_files=2,
         num_chunks=4,
         languages=["Python"],
         head_sha="b2c3d4",
     )
-    monkeypatch.setattr(repos_module, "_run_pipeline", lambda *_args, **_kwargs: result)
+    received: list[tuple[Any, ...]] = []
+
+    def run_pipeline(*args: Any, **_kwargs: Any) -> IndexResult:
+        received.append(args)
+        return result
+
+    monkeypatch.setattr(repos_module, "_run_pipeline", run_pipeline)
     snapshots = __import__("glowfin.storage.snapshots", fromlist=[""])
     monkeypatch.setattr(snapshots, "checkout_ref", lambda *_: (snapshot, "b2c3d4e"))
     monkeypatch.setattr(snapshots, "is_snapshot", lambda *_: True)
-    monkeypatch.setattr(
-        repos_module, "remove_tree", lambda path: setattr(state, "removed", str(path))
-    )
     out = Console(file=io.StringIO(), force_terminal=False, width=120)
 
-    monkeypatch.setattr(repos_module, "version_named", lambda *_: None, raising=False)
     returned = repos_module.index_target(state, str(folder), ref="main", out=out)
     assert returned is record
+    assert not old_snapshot.exists()
+    assert snapshot.exists()
+    assert received[0][1:5] == (str(snapshot), "repo-id", "demo@main", False)
+    rendered = out.file.getvalue()
+    assert "Indexing main" in rendered
+    assert "demo@main" in rendered
 
 
 def test_remove_command_removes_metadata_and_preserves_external_folder(
@@ -585,6 +604,7 @@ def test_remove_command_removes_metadata_and_preserves_external_folder(
     folder.mkdir()
     record = _repo("repo-id", "demo", folder)
     metadata = SimpleNamespace(
+        list_repos=lambda: [record],
         list_conversations=lambda _repo_id: [object()],
     )
     config = SimpleNamespace(data_dir=tmp_path / "data")
@@ -802,7 +822,10 @@ def test_remove_command_refuses_in_noninteractive_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     record = _repo("repo-id", "demo", tmp_path)
-    metadata = SimpleNamespace(list_conversations=lambda _repo_id: [])
+    metadata = SimpleNamespace(
+        list_repos=lambda: [record],
+        list_conversations=lambda _repo_id: [],
+    )
     config = SimpleNamespace(data_dir=tmp_path / "data")
     config_module = __import__("glowfin.config", fromlist=[""])
     sources = __import__("glowfin.storage.sources", fromlist=[""])
@@ -870,7 +893,10 @@ def test_remove_command_confirmation_cancel_and_remove_copy(
     folder = tmp_path / "clone"
     folder.mkdir()
     record = _repo("repo-id", "demo", folder)
-    metadata = SimpleNamespace(list_conversations=lambda _repo_id: [object()])
+    metadata = SimpleNamespace(
+        list_repos=lambda: [record],
+        list_conversations=lambda _repo_id: [object()],
+    )
     config = SimpleNamespace(data_dir=tmp_path / "data")
     config_module = __import__("glowfin.config", fromlist=[""])
     sources = __import__("glowfin.storage.sources", fromlist=[""])
@@ -957,20 +983,36 @@ def test_index_target_result_summaries_cover_changed_embedded_and_up_to_date(
     summaries = [
         (
             IndexResult(
-                "repo-id", "demo", 1, 2, ["Python"], "abc", changed_files=2, removed_files=1
+                "repo-id",
+                "demo",
+                1,
+                2,
+                ["Python"],
+                "abc",
+                changed_files=2,
+                removed_files=1,
+                full_rebuild=False,
             ),
             "changed",
         ),
-        (IndexResult("repo-id", "demo", 1, 2, ["Python"], "abc", embedded_chunks=3), "embedding"),
-        (IndexResult("repo-id", "demo", 1, 2, ["Python"], "abc"), "up to date"),
+        (
+            IndexResult(
+                "repo-id", "demo", 1, 2, ["Python"], "abc", embedded_chunks=3, full_rebuild=False
+            ),
+            "embedding",
+        ),
+        (IndexResult("repo-id", "demo", 1, 2, ["Python"], "abc", full_rebuild=False), "up to date"),
     ]
-    for result, _word in summaries:
+    for result, expected in summaries:
         out_output.seek(0)
         out_output.truncate()
         monkeypatch.setattr(
             repos_module, "_run_pipeline", lambda *_args, result=result, **_kwargs: result
         )
         repos_module.index_target(state, str(folder), out=out)
+        rendered = out_output.getvalue()
+        assert result.name in rendered
+        assert expected in rendered
 
 
 def test_index_target_existing_clone_folder_reports_update_problem(
