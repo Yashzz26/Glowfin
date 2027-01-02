@@ -40,6 +40,9 @@ def test_random_literal_assigned_to_a_secret_name_is_masked() -> None:
         'author = "Sumanth D"',
         "def rotate_token(token: str) -> str:",
         'TOKEN_URL = "https://auth.example.com/oauth/token/refresh/v2"',
+        '"token" -> "defaultTokenProvider"',
+        'case "password" -> value',
+        'val tokenQuery = """select a from b"""',
     ],
 )
 def test_ordinary_code_is_left_alone(code: str) -> None:
@@ -67,10 +70,84 @@ HEX = "9f86d081884c7d65" + "9a2feaa0c55ad015"
         'os.getenv("API_KEY", "{}")',
         '<add key="ApiKey" value="{}"/>',
         "<password>{}</password>",
+        '"password" -> "{}",',
+        'val password = """{}"""',
+        'val apiKey: String = """{}"""',
+        '"api_key" -> """{}"""',
+        "password = '''{}'''",
+        'let password: Option<&str> = Some("{}");',
+        'let password = String::from("{}");',
+        'let password = r#"{}"#;',
+        'string password = @"{}";',
+        'string password = $"{}";',
+        '"password" to "{}"',
+        'Optional<String> password = Optional.of("{}");',
+        'let password = #"{}"#',
+        'let password = Some "{}"',
+        'let password = Some(r#"{}"#);',
+        'let password = Some(String::from("{}"));',
+        'string password = @$"{}";',
+        'const apiKey = process.env.API_KEY || "{}";',
+        'const apiKey: string = process.env.API_KEY ?? "{}";',
+        'API_KEY = os.getenv("API_KEY") or "{}"',
+        'API_KEY = ENV["API_KEY"] || "{}"',
+        '$apiKey = getenv("API_KEY") ?: "{}";',
+        "$apiKey = $_ENV['API_KEY'] ?? '{}';",
+        'apiKey: config?.apiKey || process.env.API_KEY || "{}",',
+        'API_KEY = str(os.environ.get("API_KEY", "")) or "{}"',
     ],
 )
 def test_every_way_of_writing_a_secret_is_masked(line: str, value: str) -> None:
     assert redact_text(line.format(value)) == line.format(MASK)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'let password = env::var("DATABASE_PASSWORD");',
+        f'let password = env::var("{VALUE}");',
+        f'let password = std::env::var("{VALUE}");',
+        f'let password = get_secret("{VALUE}");',
+        'let password = Some("your-secret-key-here");',
+        f'let token_url = Some("{VALUE}");',
+        "const apiKey = process.env.API_KEY || config.apiKey;",
+        'API_KEY = os.getenv("API_KEY") or get_secret("API_KEY")',
+        'const apiKey = process.env.API_KEY || "your-secret-key-here";',
+        f'const tokenUrl = process.env.TOKEN_URL || "{VALUE}";',
+        f'const apiKey = process.env.API_KEY; const id = other || "{VALUE}";',
+        f'load(api_key=key, build=number or "{VALUE}")',
+    ],
+)
+def test_non_secret_wrappers_and_names_stay_readable(code: str) -> None:
+    assert redact_text(code) == code
+
+
+def test_a_default_and_a_fallback_on_one_line_are_both_masked() -> None:
+    line = 'API_KEY = os.getenv("API_KEY", "{}") or "{}"'
+    assert redact_lines([line.format(VALUE, HEX)], "python") == ([line.format(MASK, MASK)], 2)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '@api_key "{}"',
+        'config :app, :api_key, "{}"',
+        '@secret_key "{}"',
+    ],
+)
+def test_elixir_attributes_and_config_values_mask_secrets(line: str) -> None:
+    assert redact_text(line.format(VALUE)) == line.format(MASK)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "@api_key System.fetch_env!(:api_key)",
+        "config :app, :api_key, Application.fetch_env!(:app, :api_key)",
+    ],
+)
+def test_elixir_non_literal_config_values_stay_readable(line: str) -> None:
+    assert redact_text(line) == line
 
 
 @pytest.mark.parametrize(
@@ -106,6 +183,7 @@ def test_unquoted_values_are_masked_where_values_are_not_quoted() -> None:
         'secretAnnotation = "runtime.cluster.x-k8s.io/inject-ca-from-secret"',
         'password_url = "https://accounts.example.com/Reset1/password"',
         'token = f"{prefix}-{user_id}-{expires_at}"',
+        'string token = $"{user.Id}:{DateTime.UtcNow.Ticks}";',
         "curl ftp://user:passwd@files.internal/README",
         "https://name:aB3dE5fG7h@example.com/path",
         "postgres://${DB_USER}:${DB_PASSWORD}@db/app",
@@ -114,6 +192,16 @@ def test_unquoted_values_are_masked_where_values_are_not_quoted() -> None:
 )
 def test_expressions_names_and_examples_are_left_alone(code: str, language: str | None) -> None:
     assert redact_lines([code], language) == ([code], 0)
+
+
+def test_perl_data_password_is_masked() -> None:
+    lines = ["__DATA__", "password = " + "8fKq2LmZx9" + "1TbVw7RpYc"]
+    assert redact_lines(lines, "perl") == (["__DATA__", f"password = {MASK}"], 1)
+
+
+def test_perl_constant_is_not_a_secret() -> None:
+    code = "my $api_key = OAUTH2_KEY_V3X9_DEFAULT;"
+    assert redact_lines([code], "perl") == ([code], 0)
 
 
 def test_code_that_mentions_a_key_header_is_left_alone() -> None:
@@ -150,7 +238,9 @@ def test_an_excerpt_that_starts_or_ends_inside_a_key_is_masked() -> None:
 
 def test_long_lines_do_not_take_long() -> None:
     started = time.perf_counter()
-    for part in ("token", "password_", "a-", "token: a|", "http://a:", "token ", "<token>"):
+    parts = ("token", "password_", "a-", "token: a|", "http://a:", "token ", "<token>")
+    fallbacks = ("token = a || ", "token = a or ", "token=(", "token=f(a)", "token=[", "token='")
+    for part in parts + fallbacks:
         redact_text((part * 2000)[:2000])
     assert time.perf_counter() - started < 2
 
@@ -195,3 +285,20 @@ def test_excerpt_spans_and_line_numbers_are_preserved() -> None:
     clean = ContextExcerpt("a.py", 1, 1, "f", "function", "python", ("return 1",))
     (same,), none = redact_excerpts([clean])
     assert same is clean and none == 0
+
+
+def test_a_private_key_in_a_zig_multiline_string_is_masked() -> None:
+    begin, end = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    lines = [
+        "const key =",
+        f"    \\\\{begin}",
+        "    \\\\MIIEowIBAAKCAQEA0aB1cD2eF3gH4iJ5kL6mN7oP8qR9",
+        "    \\\\aB4cD5==",
+        f"    \\\\{end}",
+        ";",
+    ]
+
+    out, _ = redact_lines(lines)
+
+    assert len(out) == len(lines)
+    assert "MIIEow" not in "".join(out) and "aB4cD5" not in "".join(out)

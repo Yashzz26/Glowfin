@@ -16,6 +16,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from glowfin.generation.citation_paths import encode_path
+from glowfin.utils.lines import split_lines
+
 if TYPE_CHECKING:
     from glowfin.ingestion.chunker import IndexChunk
 
@@ -108,7 +111,7 @@ def select_context(
             for e in chosen
         ):
             continue
-        lines = chunk.body.splitlines()[:max_lines] or [""]
+        lines = split_lines(chunk.body)[:max_lines] or [""]
         cost = sum(len(line) + 7 for line in lines) + 80  # line-number gutter + header
         if chosen and used + cost > budget:
             continue
@@ -148,7 +151,9 @@ def format_excerpt(excerpt: ContextExcerpt, ref: str | None = None) -> str:
             f"### {ref}: {excerpt.file_path} lines {excerpt.start_line}-{excerpt.end_line}, {what}"
         )
     else:
-        header = f"### [{excerpt.file_path}:{excerpt.start_line}-{excerpt.end_line}] {what}"
+        header = (
+            f"### [{encode_path(excerpt.file_path)}:{excerpt.start_line}-{excerpt.end_line}] {what}"
+        )
     return f"{header}\n{numbered}"
 
 

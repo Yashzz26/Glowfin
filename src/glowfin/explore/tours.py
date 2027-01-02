@@ -34,6 +34,7 @@ from glowfin.api.engine import (
 )
 from glowfin.explore.diagrams import NON_CODE_KINDS, CallIndex
 from glowfin.generation.answering import SentenceStream
+from glowfin.generation.citation_paths import citation_label, decode_path
 from glowfin.generation.citations import BARE_LINES_RE, label
 from glowfin.generation.prompt import ContextExcerpt, format_excerpt
 from glowfin.generation.validator import (
@@ -47,6 +48,7 @@ from glowfin.retrieval.router import in_test_module, is_test_path
 from glowfin.storage.paths import embedding_cache_dir
 from glowfin.storage.symbols import DefRow
 from glowfin.utils.cache import DiskCache
+from glowfin.utils.lines import split_lines
 from glowfin.utils.links import forge_for, permalink
 from glowfin.utils.logger import get_logger
 
@@ -465,7 +467,7 @@ def stop_lines(root: str | Path, stops: list[Stop]) -> list[list[str]]:
                 text = (Path(root) / stop.file).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 text = ""
-            files[stop.file] = text.splitlines()
+            files[stop.file] = split_lines(text)
         body = files[stop.file][stop.start - 1 : stop.end] or [""]
         lines: list[str] = []
         used = 0
@@ -761,7 +763,7 @@ def _first_line(docstring: str) -> str:
     """A docstring's first sentence, with its wrapped lines joined and Javadoc markup removed
     (`{@code src}` is src), up to 200 characters."""
     lines: list[str] = []
-    for line in docstring.strip().strip("\"'").splitlines():
+    for line in split_lines(docstring.strip().strip("\"'")):
         text = line.strip().strip("\"'#*/ ").strip()
         if not text:
             if lines:
@@ -789,10 +791,11 @@ def _linked(text: str, link: Callable[[str, int, int], str | None] | None) -> st
     """Citations as Markdown links to the code (permalinks) where there is a link."""
 
     def replace(match: re.Match[str]) -> str:
-        path, start = match.group(1), int(match.group(2))
+        path, start = decode_path(match.group(1)), int(match.group(2))
         end = int(match.group(3) or start)
         url = link(path, start, end) if link else None
-        return f"[{match.group(0)[1:-1]}]({url})" if url else match.group(0)
+        label = citation_label(match, path)
+        return f"{label}({url})" if url else label
 
     return CITATION_RE.sub(replace, text)
 

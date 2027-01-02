@@ -59,19 +59,57 @@ _DESCRIBES = re.compile(
     r"annotation|class|format|pattern|regex|model|ref|version|algorithm|provider|scope|issuer|audience)s?$",
     re.IGNORECASE,
 )
-_QUOTED = r"""(?P<quote>["'`])(?P<value>[^"'`\s]{16,})(?P=quote)"""
+_QUOTED = r"""(?P<quote>["']{3}|["'`])(?P<value>[^"'`\s]{16,})(?P=quote)"""
+_WRAPPERS = (
+    r"(?:Some(?:\(\s*|\s+)"
+    r"|String::from\(\s*"
+    r"|Optional\.of(?:Nullable)?\(\s*"
+    r"|new\s+\w+\(\s*)"
+)
+_STRING_PREFIX = r"(?:r\#+|[bru]|[@$\#]+)"
+_TYPE = r"(?::\s*[&*\w][\w.&*<>\[\], |]*?|\s[*\w][\w.*\[\]]*)?"  # `: str`, ` string`
+_ASSIGN = r"(?:=>|->|:=|=|:)"
 _SECRET_LITERAL = re.compile(
     rf"""
     (?P<head>(?<![\w.-])(?P<name>{_NAME})
       (?:
         ["']?\]?\s*                                      # "api_key": / config["api_key"] =
-        (?::\s*[&*\w][\w.&*<>\[\], |]*?|\s[*\w][\w.*\[\]]*)?   # a type: `: str`, ` string`
-        \s*(?:=>|:=|=|:)\s*(?:[bru]|new\s+\w+\()?
+        {_TYPE}\s*{_ASSIGN}\s*{_WRAPPERS}{{0,3}}{_STRING_PREFIX}?
       | ["']\s*,\s*                                      # getenv("API_KEY", "...")
+      | ["']\s+to\s+                                     # "password" to "..." (Kotlin)
       | ["']\s+value\s*=\s*                              # <add key="ApiKey" value="..."/>
       )
     )
     {_QUOTED}
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+# What can stand before a fallback: names, calls, subscripts and strings, and earlier fallbacks.
+# There is no `;`, `=` or bare comma, so the match stays inside one value, and its length is capped
+# to keep long lines fast.
+_FALLBACK = r"""
+    (?:
+        [\w$.!\s]|\?\.|::|->|\|\||\?\?|\?:
+      | \((?:[^()]|\([^()]{0,100}\)){0,100}+\)            # a call, with one call inside it
+      | \[[^\[\]]{0,100}\]
+      | "[^"]{0,100}"|'[^']{0,100}'
+    ){1,100}?
+    (?:\|\||\?\?|\?:|\bor\b)\s*
+"""
+# `api_key = os.getenv("API_KEY") or "..."`. Separate from `_SECRET_LITERAL`, and run after it, so
+# that both values in `os.getenv("API_KEY", "...") or "..."` are masked.
+_SECRET_FALLBACK = re.compile(
+    rf"""
+    (?P<head>(?<![\w.-])(?P<name>{_NAME})
+      ["']?\]?\s*{_TYPE}\s*{_ASSIGN}\s*{_FALLBACK}{_WRAPPERS}{{0,3}}{_STRING_PREFIX}?
+    )
+    {_QUOTED}
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+_ELIXIR_SECRET = re.compile(
+    rf"""
+    (?P<head>(?<!\w)[@:](?P<name>{_NAME})(?:\s*,\s*|\s+)){_QUOTED}
     """,
     re.VERBOSE | re.IGNORECASE,
 )
@@ -105,8 +143,8 @@ _STAND_INS = frozenset(
 # Languages whose values are often written without quotes. In the others, an unquoted value is an
 # expression. An unknown language counts as one of these.
 _CODE = frozenset(
-    "c cpp csharp dart go java javascript kotlin objc ocaml php python ruby rust solidity sql swift "
-    "typescript notebook".split()
+    "c cpp csharp dart go java javascript kotlin objc ocaml php python ruby rust scala "
+    "solidity sql swift typescript notebook".split()
 )
 _WORD_RE = re.compile(r"v?\d{1,4}[a-z]?|[a-z0-9]{1,3}|[A-Za-z]?[a-z]+|[A-Z]+")
 _CAMEL_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -116,7 +154,8 @@ _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----")
 _PRIVATE_KEY_END = re.compile(r"-----END (?:[A-Z]+ )*PRIVATE KEY-----")
 # A line of a key block: base64, perhaps inside a string, or a header of an encrypted key.
 _KEY_MATERIAL = re.compile(
-    r"^[\s\"'`+(]*(?:(?:Proc-Type|DEK-Info): .*|[A-Za-z0-9+/=]+)(?:\\[nr])*[\s\"'`+,;)\\]*$"
+    # `\\\\` opens each line of a Zig multi-line string.
+    r"^[\s\"'`+(]*(?:\\\\)?\s*(?:(?:Proc-Type|DEK-Info): .*|[A-Za-z0-9+/=]+)(?:\\[nr])*[\s\"'`+,;)\\]*$"
 )
 _KEY_START = re.compile(r"[A-Za-z0-9+/]{16,}|(?:Proc-Type|DEK-Info): ")
 
@@ -125,7 +164,7 @@ def _looks_random(value: str) -> bool:
     """Long, mixed-character, high-entropy literals look like keys; words and paths don't."""
     if len(value) < 16 or "/" in value.strip("/") and value.count("/") > 2:
         return False
-    if re.search(r"://|\$\{|\{\{|\{\w*\}|<\w+>|%\(", value):
+    if re.search(r"://|\$\{|\{\{|\{[^{}]*\}|<\w+>|%\(", value):
         return False  # an address, or a template that is filled in later
     if _HEX_RE.fullmatch(value):
         # Sixteen kinds of character can't reach the entropy below.
@@ -185,7 +224,7 @@ def redact_lines(lines: Iterable[str], language: str | None = None) -> tuple[lis
                 if not _is_key_line(out[back]):
                     break
                 out[back] = MASK
-        new, hits = _mask_line(line, bare=language not in _CODE)
+        new, hits = _mask_line(line, language=language)
         masked += hits
         out.append(new)
     return out, masked
@@ -195,7 +234,7 @@ def _is_key_line(line: str) -> bool:
     return bool(_KEY_MATERIAL.match(line) and _KEY_START.search(line))
 
 
-def _mask_line(line: str, *, bare: bool) -> tuple[str, int]:
+def _mask_line(line: str, *, language: str | None) -> tuple[str, int]:
     new, hits = _KNOWN_FORMATS.subn(MASK, line)
 
     def value(match: re.Match[str]) -> str:
@@ -207,6 +246,9 @@ def _mask_line(line: str, *, bare: bool) -> tuple[str, int]:
         return f"{match['head']}{quote}{MASK}{quote}"
 
     def bare_value(match: re.Match[str]) -> str:
+        # Perl can contain raw data after __DATA__, so exempt only constant names.
+        if language == "perl" and re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+", match["value"]):
+            return match.group(0)
         # `settings.OPENAI_API_KEY` is where the key comes from, not the key.
         dotted = re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", match["value"])
         return match.group(0) if dotted else value(match)
@@ -223,9 +265,11 @@ def _mask_line(line: str, *, bare: bool) -> tuple[str, int]:
 
     new = _URL_PASSWORD.sub(url_password, new)
     new = _SECRET_LITERAL.sub(value, new)
+    new = _SECRET_FALLBACK.sub(value, new)
+    new = _ELIXIR_SECRET.sub(value, new)
     new = _SECRET_ELEMENT.sub(value, new)
     new = _AUTH_HEADER.sub(value, new)
-    if bare:
+    if language not in _CODE:
         new = _SECRET_BARE.sub(bare_value, new)
     return new, hits
 

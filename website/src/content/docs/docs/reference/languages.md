@@ -26,14 +26,19 @@ extensions are skipped.
 | PHP | `php` | `.php` |
 | C# | `csharp` | `.cs` |
 | Kotlin | `kotlin` | `.kt`, `.kts` |
+| Scala | `scala` | `.scala`, `.sc` |
 | Swift | `swift` | `.swift` |
 | Objective-C | `objc` | `.m` |
 | Bash | `bash` | `.sh`, `.bash`, `.zsh` |
 | OCaml | `ocaml` | `.ml`, `.mli` |
 | SQL | `sql` | `.sql` |
 | Dart | `dart` | `.dart` |
+| Perl | `perl` | `.pl`, `.pm` |
+| Julia | `julia` | `.jl` |
 | Lua | `lua` | `.lua` |
 | Solidity | `solidity` | `.sol` |
+| Elixir | `elixir` | `.ex`, `.exs` |
+| Zig | `zig` | `.zig` |
 
 Documentation, configuration and build files:
 

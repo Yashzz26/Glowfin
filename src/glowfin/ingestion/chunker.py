@@ -33,10 +33,11 @@ from typing import TYPE_CHECKING
 
 from glowfin.ingestion.documents import category
 from glowfin.ingestion.keywords import keyword_text
+from glowfin.utils.lines import split_lines
 from glowfin.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from glowfin.ingestion.parser import Definition, ParsedFile
 
@@ -123,7 +124,7 @@ def doc_summary(docstring: str) -> str:
     """The first sentence of a doc comment or docstring, without comment markers."""
     text = " ".join(
         stripped
-        for line in docstring.splitlines()
+        for line in split_lines(docstring)
         if (stripped := _COMMENT_MARK_RE.sub("", line).strip()) and not stripped.startswith("@")
     )
     first = _SENTENCE_END_RE.split(text, maxsplit=1)[0].strip()
@@ -282,6 +283,10 @@ def _combine(a: _Piece, b: _Piece, tokens: int) -> _Piece:
     )
 
 
+def _by_line(definitions: list[Definition]) -> Iterator[Definition]:
+    return iter(sorted(definitions, key=lambda d: d.start_line))
+
+
 class _PieceBuilder:
     """Walks one file's definitions and produces non-overlapping pieces in line order."""
 
@@ -315,14 +320,24 @@ class _PieceBuilder:
         self, definitions: list[Definition], start: int, end: int, owner: Definition | None
     ) -> list[_Piece]:
         out: list[_Piece] = []
-        cursor = start
-        for definition in sorted(definitions, key=lambda d: d.start_line):
+        # Per scope being cut up: its definitions still to come, the next line, the last line and
+        # the definition it is. A stack, not recursion: functions can nest thousands deep.
+        stack = [(_by_line(definitions), start, end, owner)]
+        while stack:
+            rest, cursor, end, owner = stack.pop()
+            definition = next(rest, None)
+            if definition is None:
+                if cursor <= end:
+                    out += self.gap(cursor, end, owner)
+                continue
             d_start = max(definition.start_line, cursor)
             d_end = min(definition.end_line, end)
-            if d_end < d_start:
-                continue  # overlaps a definition already covered
+            if d_end < d_start:  # overlaps a definition already covered
+                stack.append((rest, cursor, end, owner))
+                continue
             if d_start > cursor:
                 out += self.gap(cursor, d_start - 1, owner)
+            stack.append((rest, d_end + 1, end, owner))
             tokens = self.tokens(d_start, d_end)
             if tokens <= self.chunker.max_tokens:
                 out.append(
@@ -340,12 +355,9 @@ class _PieceBuilder:
                     )
                 )
             elif definition.children:
-                out += self.pieces(definition.children, d_start, d_end, owner=definition)
+                stack.append((_by_line(definition.children), d_start, d_end, definition))
             else:
                 out += self.windows(d_start, d_end, definition)
-            cursor = d_end + 1
-        if cursor <= end:
-            out += self.gap(cursor, end, owner)
         return out
 
     def gap(self, start: int, end: int, owner: Definition | None) -> list[_Piece]:

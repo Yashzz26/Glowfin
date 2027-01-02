@@ -23,52 +23,12 @@ from pathlib import Path
 
 from git import Git, GitError
 
+from glowfin.languages import EXTENSION_LANGUAGES
 from glowfin.utils.ignore import IGNORE_FILE, IgnoreFilter
+from glowfin.utils.lines import split_lines
 from glowfin.utils.logger import get_logger
 
 logger = get_logger("ingestion.walker")
-
-# File extension -> language. Extensions not listed are skipped.
-EXTENSION_LANGUAGES: dict[str, str] = {
-    ".py": "python",
-    ".pyi": "python",
-    ".go": "go",
-    ".js": "javascript",
-    ".jsx": "javascript",
-    ".mjs": "javascript",
-    ".cjs": "javascript",
-    ".ts": "typescript",
-    ".tsx": "typescript",
-    ".mts": "typescript",
-    ".cts": "typescript",
-    ".rs": "rust",
-    ".c": "c",
-    ".h": "c",
-    ".cc": "cpp",
-    ".cpp": "cpp",
-    ".cxx": "cpp",
-    ".hpp": "cpp",
-    ".hh": "cpp",
-    ".hxx": "cpp",
-    ".java": "java",
-    ".rb": "ruby",
-    ".rake": "ruby",
-    ".php": "php",
-    ".cs": "csharp",
-    ".kt": "kotlin",
-    ".kts": "kotlin",
-    ".swift": "swift",
-    ".m": "objc",
-    ".sh": "bash",
-    ".bash": "bash",
-    ".zsh": "bash",
-    ".ml": "ocaml",
-    ".mli": "ocaml",
-    ".sql": "sql",
-    ".dart": "dart",
-    ".lua": "lua",
-    ".sol": "solidity",
-}
 
 # Docs, configuration and build files (indexed when ``[index] include_docs`` is on).
 DOC_EXTENSIONS: dict[str, str] = {
@@ -225,7 +185,7 @@ class GitWalker:
             logger.debug("Skipping binary file: %s", abs_path)
             return None
         text = data.decode("utf-8", errors="replace")
-        if language != "notebook" and any(len(line) > MAX_LINE_CHARS for line in text.splitlines()):
+        if language != "notebook" and any(len(line) > MAX_LINE_CHARS for line in split_lines(text)):
             logger.debug("Skipping minified/generated file: %s", abs_path)
             return None
         return text

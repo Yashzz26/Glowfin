@@ -165,7 +165,7 @@ chunking settings change, or with `glowfin index --full`.
   signature, doc comment, enclosing definition), every **call site** (name and what it was called
   on) and the **imports** (local name, module, imported name)
 - Languages: Python, Go, JavaScript, TypeScript (and TSX), Rust, C, C++, Java, Ruby, PHP, C#,
-  Kotlin, Swift, Objective-C, Dart, Bash, OCaml, Lua and Solidity. JS/TS functions bound to a `const` count as functions
+  Kotlin, Swift, Objective-C, Dart, Scala, Elixir, Bash, OCaml, Julia, Perl, Lua, Solidity and Zig. JS/TS functions bound to a `const` count as functions
 - A definition's span includes its decorators and the doc comment directly above it
 
 ### documents.py: Docs, config and build files
@@ -617,6 +617,12 @@ app shows them within seconds.
   constant are resolved within the package.
 - Contradicted only when the code agrees with itself on one other value and that value isn't an
   "unset" placeholder.
+
+### contradictions.py: pages that disagree (no LLM)
+- Compares the values `values.py` read from two pages when the code doesn't settle the default.
+- Leaves out flags, one-word names, dotted paths, names the code defines more than once, values for
+  one case ("10 on the free plan") and pages of one release, since two pages may then mean different settings.
+- Medium confidence: nothing says which page is right.
 
 ### judge.py: statements (LLM)
 - Candidates are concrete statements the first checks couldn't settle (numbers, names, quoted

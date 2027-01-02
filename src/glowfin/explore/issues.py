@@ -32,10 +32,12 @@ from typing import TYPE_CHECKING, Any
 
 from glowfin.explore.diagrams import NON_CODE_KINDS
 from glowfin.explore.tours import Stop, choose_stops, reading_order
+from glowfin.languages import CODE_SUFFIXES, any_suffix
 from glowfin.retrieval.glossary import is_abbreviation
 from glowfin.retrieval.router import identifiers_in, is_test_path, plan_query
 from glowfin.storage.chunks import ChunkStore
 from glowfin.storage.symbols import BUILTIN_MEMBERS, DefRow, SymbolTable, first_overloads
+from glowfin.utils.lines import split_lines
 from glowfin.utils.logger import get_logger
 from glowfin.utils.markdown import code, inert
 
@@ -95,15 +97,13 @@ _RUBY_FRAME_RE = re.compile(
 )
 _PATH_LINE_RE = re.compile(
     r"(?<![\w/.@-])(?P<path>(?:[A-Za-z]:)?/?(?:[\w.@+-]+/)*[\w.@+-]+\."
-    r"(?:go|rs|py|rb|c|h|cc|cpp|hpp|java|kt|ts|tsx|js|jsx|mjs|cjs|php|cs|swift|scala|"
-    r"dart|m|ml|mli|sol)):"
+    rf"{any_suffix(CODE_SUFFIXES)}):"
     r"(?P<line>\d+)"
 )
 _GO_FUNC_RE = re.compile(r"^\s*(?:[\w.-]+/)*[\w.-]+\.(?:\(\*?(?P<type>\w+)\)\.)?(?P<func>\w+)\(")
 _PATH_RE = re.compile(
     r"(?<![\w/.@-])(?P<path>(?:[\w.@+-]+/)+[\w.@+-]+\.[A-Za-z0-9]{1,5}|[\w.-]+\."
-    r"(?:go|rs|py|rb|java|kt|ts|tsx|js|jsx|mjs|vue|svelte|c|h|cc|cpp|hpp|php|cs|swift|toml|"
-    r"yaml|yml|dart|m|ml|mli|sol))(?![\w/])"
+    rf"{any_suffix(CODE_SUFFIXES | {'vue', 'svelte', 'toml', 'yaml', 'yml'})})(?![\w/])"
 )
 # The message of an exception or error line, as the code that raises it would have it.
 _ERROR_LINE_RE = re.compile(
@@ -714,7 +714,7 @@ def _declarations(table: SymbolTable | None, hits: list[IndexChunk], text: str) 
     for chunk in hits:
         if chunk.category != "code" or is_test_path(chunk.file_path) or text not in chunk.body:
             continue
-        for offset, line in enumerate(chunk.body.splitlines()):
+        for offset, line in enumerate(split_lines(chunk.body)):
             if declaration.search(line):
                 stop = _declaration_stop(table, chunk, chunk.start_line + offset, text)
                 stops.setdefault((stop.file, stop.start), stop)
@@ -727,7 +727,7 @@ def _declaration_stop(table: SymbolTable | None, chunk: IndexChunk, line: int, n
     unit = table.enclosing(chunk.file_path, line) if table is not None else None
     if unit is not None and unit.kind in _CALLABLE_KINDS and unit.end - unit.start <= 150:
         return _stop(unit, chunk.file_path)
-    lines = chunk.body.splitlines()[line - chunk.start_line :]
+    lines = split_lines(chunk.body)[line - chunk.start_line :]
     depth, end = 0, line
     for offset, text in enumerate(lines[:30]):
         depth += sum(text.count(c) for c in "([{") - sum(text.count(c) for c in ")]}")

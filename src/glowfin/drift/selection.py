@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 
 from glowfin.drift.evidence import NON_CODE_KINDS
 from glowfin.drift.statements import Statement, code_spans, span_target
+from glowfin.languages import CODE_SUFFIXES, any_suffix
 
 if TYPE_CHECKING:
     from glowfin.storage.symbols import SymbolTable
@@ -42,7 +43,7 @@ MIN_PRIORITY = 2
 _GENERIC_FOLDERS = frozenset(
     "src lib libs docs doc test tests testdata util utils internal pkg common core main scripts "
     "examples example tools build dist vendor third_party crates packages modules assets static "
-    "public website site bin include source sources java kotlin python resources".split()
+    "public website site bin include source sources java kotlin scala python resources".split()
 )
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]+")
 _VERSION_RE = re.compile(r"\b(?:v?\d+\.\d+(?:\.\d+)*|(?:19|20)\d\d)\b")
@@ -95,8 +96,8 @@ _FILE_RE = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w-]+\.[A-Za-z]{1,5})(?![\w/-
 # Endings that make a dotted name a file (`uv.lock`, `pyproject.toml`), not code (`mutex.lock()`
 # has its parentheses, `Path.lock` a capital).
 _FILE_ENDING_RE = re.compile(
-    r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.(?:toml|lock|txt|json|ya?ml|cfg|ini|conf|md|rst|py|pyi|rs|go|"
-    r"js|mjs|ts|tsx|rb|java|kt|sh|ps1|cmd|bat|exe|html|css|xml|csv|env|whl|zip|gz|tar)$"
+    r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.(?:toml|lock|txt|json|ya?ml|cfg|ini|conf|md|rst|ps1|cmd|bat|"
+    rf"exe|html|css|xml|csv|env|whl|zip|gz|tar|{any_suffix(CODE_SUFFIXES)})$"
 )
 
 

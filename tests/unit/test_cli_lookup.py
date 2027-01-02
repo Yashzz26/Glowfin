@@ -16,6 +16,7 @@ from rich.console import Console
 
 from glowfin.cli import _common
 from glowfin.cli import repos as repos_module
+from glowfin.cli.repos import index_target
 from glowfin.storage import lookup
 from glowfin.storage.lookup import AmbiguousRepoError, indexable, match_repo
 from glowfin.storage.metadata import RepoRecord
@@ -126,6 +127,15 @@ def test_matches_clone_urls_and_owner_repo(
     assert match_repo(repos, "https://github.com/other/api", tmp_path) is None
 
 
+def test_azure_repositories_match_without_git_in_the_url(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    remote = "git@ssh.dev.azure.com:v3/org/proj/repo"
+    subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", remote], check=True)
+    record = _repo("c0ffee00-0000", "api", tmp_path)
+    for target in ("proj/repo", remote, "https://dev.azure.com/org/proj/_git/repo"):
+        assert match_repo([record], target, tmp_path.parent) is record, target
+
+
 def test_web_keys_ignore_the_port(tmp_path: Path) -> None:
     checkout = tmp_path / "api"
     checkout.mkdir()
@@ -139,6 +149,70 @@ def test_web_keys_ignore_the_port(tmp_path: Path) -> None:
     assert lookup._web_key("http://gitea.local:3000/me/repo") == "gitea.local/me/repo"
     assert lookup._web_key("https://gitea.local/me/repo.git") == "gitea.local/me/repo"
     assert match_repo([record], "http://gitea.local:3000/me/repo", tmp_path).id == "c0ffee00-0000"  # type: ignore[union-attr]
+
+
+def _cloned(tmp_path: Path, repo_id: str, remote: str) -> RepoRecord:
+    checkout = tmp_path / repo_id
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "remote", "add", "origin", remote], check=True)
+    return _repo(repo_id, "api", checkout)
+
+
+def test_ports_must_match_when_both_addresses_give_one(tmp_path: Path) -> None:
+    first = _cloned(tmp_path, "aaaa0000-0000", "http://localhost:3000/me/api.git")
+
+    def found(target: str, *records: RepoRecord) -> str | None:
+        match = match_repo(list(records), target, tmp_path)
+        return match.id if match else None
+
+    assert found("http://localhost:8080/me/api", first) is None
+    assert found("https://localhost:8080/me/api.git", first) is None
+    assert found("http://localhost:3000/me/api", first) == first.id
+    # No port on one side, so the port is ignored.
+    assert found("http://localhost/me/api", first) == first.id
+    assert found("me/api", first) == first.id
+
+    second = _cloned(tmp_path, "bbbb0000-0000", "http://localhost:8080/me/api.git")
+    assert found("http://localhost:3000/me/api", first, second) == first.id
+    assert found("http://localhost:8080/me/api", first, second) == second.id
+    with pytest.raises(AmbiguousRepoError):
+        found("http://localhost/me/api", first, second)
+
+
+@pytest.mark.parametrize("target", ["https://github.com/ann/api", "ann/api", "api"])
+def test_indexing_an_ambiguous_repository_lists_the_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+) -> None:
+    records = [
+        _cloned(tmp_path, repo_id, "https://github.com/ann/api.git")
+        for repo_id in ("aaaa0000-0000", "bbbb0000-0000")
+    ]
+    metadata = SimpleNamespace(list_repos=lambda: records)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(typer.Exit) as status:
+        _common.resolve_repo(target, metadata)  # type: ignore[arg-type]
+    expected = capsys.readouterr().err
+
+    state = SimpleNamespace(metadata=metadata, data_dir=tmp_path / "data")
+    with pytest.raises(typer.Exit) as index:
+        index_target(state, target)  # type: ignore[arg-type]
+    printed = capsys.readouterr().err
+
+    assert "matches 2 repositories. Name one by its id:" in " ".join(printed.split())
+    assert "aaaa0000  api" in printed and "bbbb0000  api" in printed
+    assert printed == expected  # the same list as the other commands
+    assert index.value.exit_code == status.value.exit_code == 2
+
+
+def test_an_ssh_port_is_not_compared_with_a_web_port(tmp_path: Path) -> None:
+    record = _cloned(tmp_path, "cccc0000-0000", "ssh://git@gitea.local:2222/me/repo.git")
+    match = match_repo([record], "http://gitea.local:3000/me/repo", tmp_path)
+    assert match is not None and match.id == record.id
 
 
 def test_indexable_offers_the_git_checkout_or_a_safe_url(tmp_path: Path) -> None:
@@ -584,6 +658,7 @@ def test_index_target_supports_snapshot_ref_and_removes_replaced_snapshot(
     snapshots = __import__("glowfin.storage.snapshots", fromlist=[""])
     monkeypatch.setattr(snapshots, "checkout_ref", lambda *_: (snapshot, "b2c3d4e"))
     monkeypatch.setattr(snapshots, "is_snapshot", lambda *_: True)
+    monkeypatch.setattr(snapshots, "snapshot_origins", lambda *_: [str(folder)])
     out = Console(file=io.StringIO(), force_terminal=False, width=120)
 
     returned = repos_module.index_target(state, str(folder), ref="main", out=out)
@@ -616,15 +691,15 @@ def test_remove_command_removes_metadata_and_preserves_external_folder(
     sources = __import__("glowfin.storage.sources", fromlist=[""])
     snapshots = __import__("glowfin.storage.snapshots", fromlist=[""])
     monkeypatch.setattr(sources, "is_clone", lambda *_: False)
-    monkeypatch.setattr(sources, "remove_repo", lambda *_args: setattr(state, "removed", True))
+    removed: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(sources, "remove_repo", lambda *args: removed.append(args))
     monkeypatch.setattr(snapshots, "is_snapshot", lambda *_: False)
 
-    state = SimpleNamespace(removed=False)
     output = io.StringIO()
     monkeypatch.setattr(repos_module.console, "print", lambda text: output.write(str(text)))
 
     repos_module.remove("demo", yes=True)
-    assert state.removed is True
+    assert removed == [(metadata, config.data_dir, record)]
 
 
 def test_status_command_reports_json_without_rendering_grid(
@@ -715,7 +790,7 @@ def test_index_target_existing_url_pulls_or_reports_pull_problem(
     security = __import__("glowfin.api.security", fromlist=[""])
     sources = __import__("glowfin.storage.sources", fromlist=[""])
     monkeypatch.setattr(security, "is_safe_clone_url", lambda _: True)
-    monkeypatch.setattr(repos_module, "match_repo", lambda *_: record)
+    monkeypatch.setattr(_common, "match_or_exit", lambda *_: record)
     monkeypatch.setattr(sources, "is_clone", lambda *_: True)
     monkeypatch.setattr(sources, "update_clone", lambda *_: "offline")
     warnings: list[str] = []
@@ -776,7 +851,7 @@ def test_index_target_missing_indexed_folder_and_index_busy(
     record = _repo("repo-id", "missing", missing)
     metadata = SimpleNamespace(list_repos=lambda: [record])
     state = SimpleNamespace(metadata=metadata, data_dir=tmp_path / "data")
-    monkeypatch.setattr(repos_module, "match_repo", lambda *_: record)
+    monkeypatch.setattr(_common, "match_or_exit", lambda *_: record)
     out = Console(file=io.StringIO(), force_terminal=False, width=120)
     with pytest.raises(typer.Exit) as raised:
         repos_module.index_target(state, "missing", out=out)
@@ -920,8 +995,8 @@ def test_remove_command_confirmation_cancel_and_remove_copy(
     monkeypatch.setattr(_common, "interactive", lambda: True)
     monkeypatch.setattr(sources, "is_clone", lambda *_: True)
     monkeypatch.setattr(snapshots, "is_snapshot", lambda *_: False)
-    removed: list[Any] = []
-    monkeypatch.setattr(sources, "remove_repo", lambda *_args: removed.append(_args))
+    removed: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(sources, "remove_repo", lambda *args: removed.append(args))
 
     messages: list[str] = []
     monkeypatch.setattr(repos_module.err, "print", lambda text: messages.append(str(text)))
@@ -934,7 +1009,38 @@ def test_remove_command_confirmation_cancel_and_remove_copy(
 
     monkeypatch.setattr(repos_module.typer, "confirm", lambda *_, **__: True)
     repos_module.remove("demo", yes=False)
-    assert len(removed) == 1
+    assert removed == [(metadata, config.data_dir, record)]
+
+
+def test_remove_refuses_a_repository_subfolder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = tmp_path / "repository"
+    subfolder = repository / "src"
+    subfolder.mkdir(parents=True)
+    record = _repo("repo-id", "repository", repository)
+    metadata = SimpleNamespace(
+        list_repos=lambda: [record],
+        list_conversations=lambda _repo_id: [],
+    )
+    config = SimpleNamespace(data_dir=tmp_path / "data")
+    config_module = __import__("glowfin.config", fromlist=[""])
+    sources = __import__("glowfin.storage.sources", fromlist=[""])
+    snapshots = __import__("glowfin.storage.snapshots", fromlist=[""])
+    monkeypatch.setattr(config_module, "get_config", lambda: config)
+    monkeypatch.setattr(_common, "metadata_store", lambda: metadata)
+    monkeypatch.setattr(_common, "resolve_repo", lambda *_: record)
+    monkeypatch.setattr(sources, "is_clone", lambda *_: False)
+    monkeypatch.setattr(snapshots, "is_snapshot", lambda *_: False)
+    removed: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(sources, "remove_repo", lambda *args: removed.append(args))
+
+    with pytest.raises(typer.Exit) as raised:
+        repos_module.remove(str(subfolder), yes=True)
+
+    assert raised.value.exit_code == 2
+    assert removed == []
 
 
 def test_index_target_snapshot_error_and_clone_error(
@@ -1043,7 +1149,7 @@ def test_index_target_existing_clone_folder_reports_update_problem(
     security = __import__("glowfin.api.security", fromlist=[""])
     sources = __import__("glowfin.storage.sources", fromlist=[""])
     monkeypatch.setattr(security, "is_safe_clone_url", lambda _: True)
-    monkeypatch.setattr(repos_module, "match_repo", lambda *_: record)
+    monkeypatch.setattr(_common, "match_or_exit", lambda *_: record)
     monkeypatch.setattr(sources, "is_clone", lambda *_: True)
     monkeypatch.setattr(sources, "update_clone", lambda *_: "network unavailable")
     result = IndexResult("repo-id", "demo", 1, 2, ["Python"], "abc")
@@ -1074,7 +1180,7 @@ def test_index_target_ref_resets_existing_repo_id(
     monkeypatch.setattr(snapshots, "is_snapshot", lambda *_: True)
     result = IndexResult("repo-id", "demo", 1, 2, ["Python"], "abcdef")
     monkeypatch.setattr(repos_module, "_run_pipeline", lambda *_args, **_kwargs: result)
-    monkeypatch.setattr(repos_module, "match_repo", lambda *_: record)
+    monkeypatch.setattr(_common, "match_or_exit", lambda *_: record)
     out = Console(file=io.StringIO(), force_terminal=False, width=120)
     assert repos_module.index_target(state, "demo", ref="main", out=out) is record
 

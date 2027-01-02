@@ -6,7 +6,8 @@ what the previous ones left open:
 1. **References** (no tokens): names, flags, commands, environment variables and paths the docs
    mention that no longer exist (:mod:`glowfin.drift.references`).
 2. **Values** (no tokens): documented defaults that differ from the literal the code assigns
-   (:mod:`glowfin.drift.values`).
+   (:mod:`glowfin.drift.values`), or, when the code sets none, from the default another page gives
+   (:mod:`glowfin.drift.contradictions`).
 3. **Claims** (LLM): concrete statements the first two couldn't settle, judged in batches against
    the code most related to them and the definitions of the names they mention, with every
    "incorrect" verdict confirmed and every verdict cached (:mod:`glowfin.drift.judge`). Each run
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from glowfin.drift.agents import agent_glob_findings
+from glowfin.drift.contradictions import Contradiction, find_contradictions
 from glowfin.drift.docset import (
     CHECKED_ROLES,
     CURRENT_ROLES,
@@ -52,7 +54,7 @@ from glowfin.drift.evidence import (
     setting_anchors,
     words_of,
 )
-from glowfin.drift.findings import DriftFinding
+from glowfin.drift.findings import DriftFinding, fingerprint
 from glowfin.drift.fixes import attach_fixes
 from glowfin.drift.history import History
 from glowfin.drift.judge import Item, StatementJudge
@@ -71,8 +73,10 @@ from glowfin.drift.values import (
 )
 from glowfin.generation.prompt import ContextExcerpt, select_context
 from glowfin.generation.redact import redact_excerpts
+from glowfin.languages import CODE_SUFFIXES, any_suffix
 from glowfin.retrieval.router import is_test_path
 from glowfin.utils.files import OutsideRepoError, repo_file
+from glowfin.utils.lines import split_lines
 from glowfin.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -288,7 +292,38 @@ def _value_reason(verdict: ValueVerdict, shown: str) -> str:
         )
     if verdict.supported:
         return f"`{shown}` defaults to `{code}` in the code."
+    if code == "<missing>":
+        return f"The docs say `{shown}` defaults to `{claim.value}`; not in values.yaml."
     return f"The docs say `{shown}` defaults to `{claim.value}`; the code sets `{code}`."
+
+
+def _contradiction_finding(pair: Contradiction, roles: dict[str, DocRole]) -> DriftFinding:
+    s, there = pair.claim.statement, pair.other.statement
+    return DriftFinding(
+        claim=s.text,
+        doc_file=s.doc_file,
+        doc_line=s.line,
+        status="contradicted",
+        score=1.0,
+        reason=(
+            f"This page says `{pair.claim.key}` defaults to `{pair.claim.value}`; "
+            f"`{there.doc_file}:{there.line}` says `{pair.other.value}`."
+        ),
+        kind="value",
+        subject=pair.claim.key,
+        # Nothing says which page is right, so a CI gate doesn't fail on it by default.
+        confidence="medium",
+        evidence={
+            "documented": pair.claim.value,
+            "target": there.doc_file,  # so a change to either page counts (--changed-since)
+            "target_line": there.line,
+            "target_claim": there.text,
+            "target_value": pair.other.value,
+        },
+        doc_role=roles.get(s.doc_file, DocRole.CURRENT).value,
+        # Not the ID of the same line's value check: dismissing one must not hide the other.
+        fingerprint=fingerprint(s.doc_file, "page", s.text, pair.claim.key),
+    )
 
 
 async def check_statements(
@@ -354,7 +389,9 @@ async def check_statements(
     report("values", len(findings), len(statements))
     current = [s for s in statements if roles.get(s.doc_file, DocRole.CURRENT) in CURRENT_ROLES]
     claims = value_claims(current) + served_port_claims(current, workspace.project)
-    index = await asyncio.to_thread(ValueIndex.build, root, workspace.tree, claims)
+    # Any two checked pages can contradict each other, a contributing guide's included.
+    documented = value_claims(statements)
+    index = await asyncio.to_thread(ValueIndex.build, root, workspace.tree, claims + documented)
     for verdict in check_values(claims, index):
         s = verdict.claim.statement
         decided.add((s.doc_file, s.line))
@@ -374,7 +411,9 @@ async def check_statements(
                 code_excerpt=evidence.text,
                 reason=_value_reason(verdict, shown),
                 kind="value",
-                suggestion=None if verdict.supported else evidence.value,
+                suggestion=(
+                    None if verdict.supported or evidence.value == "<missing>" else evidence.value
+                ),
                 subject=verdict.claim.key,
                 confidence=verdict.confidence,  # type: ignore[arg-type]
                 evidence={
@@ -385,6 +424,11 @@ async def check_statements(
                 doc_role=roles.get(s.doc_file, DocRole.CURRENT).value,
             )
         )
+    pairs = await asyncio.to_thread(find_contradictions, documented, index, root, workspace.tree)
+    for pair in pairs:
+        for side in (pair.claim.statement, pair.other.statement):
+            decided.add((side.doc_file, side.line))
+        findings.append(_contradiction_finding(pair, roles))
 
     if docs:
         report("links", len(findings), len(statements))
@@ -694,7 +738,7 @@ def _uses_after(root: Path, file: str, start: int, end: int) -> list[ContextExce
     name holding it is specific (in a few lines of the file): what the code does with a flag
     it computes may be what the statement is about."""
     try:
-        lines = repo_file(root, file).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = split_lines(repo_file(root, file).read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return []
     names = {m.group(1) for line in lines[start - 1 : end] if (m := _ASSIGNED_RE.match(line))}
@@ -728,8 +772,7 @@ async def _anchor_hits(store: Any, anchors: list[str]) -> tuple[list[IndexChunk]
 
 _SECTION_CHUNKS = 2
 _FILE_NAME_RE = re.compile(
-    r"(?<![\w/.-])((?:[\w.-]+/)*[\w-]+\.(?:py|go|rs|ts|tsx|js|jsx|mjs|java|kt|rb|php|cs|c|h|cc|"
-    r"cpp|hpp|swift|scala|sh|dart|m|ml|mli|sol))(?![\w/-])"
+    r"(?<![\w/.-])((?:[\w.-]+/)*[\w-]+\." rf"{any_suffix(CODE_SUFFIXES)})(?![\w/-])"
 )
 
 

@@ -9,6 +9,7 @@ none with ``--no-llm``).
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import sys
 from pathlib import Path
@@ -25,6 +26,7 @@ from glowfin.cli._app import EXPLORE, app, console, err
 from glowfin.cli._common import REPO_HELP, complete_repo, emit_json, print_usage
 from glowfin.cli.answers import _check_ready, _Engine, styled_answer
 from glowfin.cli.repos import index_offer
+from glowfin.generation.citation_paths import display_citations
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -100,6 +102,8 @@ def diagram(
     if out is not None and out.suffix.lower() not in {".md", ".mmd", ".markdown"}:
         err.print("[red]Save diagrams as .md (Markdown) or .mmd (Mermaid).[/red]")
         raise typer.Exit(2)
+    if out is not None and not json_out:
+        (out,) = _common.prepare_outputs(out)
     config = get_config()
     record = _common.resolve_repo(repo)
     _check_ready(record)
@@ -112,6 +116,9 @@ def diagram(
     table = SymbolStore(record.id, config.data_dir).load()
     try:
         if target:
+            file, _, line = target.rpartition(":")
+            if file and line.isdigit():
+                target = f"{_common.repo_path(record, file)}:{line}"
             drawing = call_flow(table, find_definition(table, target), depth=depth)
         else:
             repo_map = RepoMap.load(repomap_path(config.data_dir, record.id))
@@ -253,6 +260,8 @@ def tour(
     if out is not None and out.suffix.lower() not in {".tour", ".md", ".markdown", ".json"}:
         err.print("[red]Save tours as .tour (CodeTour) or .md (Markdown).[/red]")
         raise typer.Exit(2)
+    if out is not None and not json_out:
+        (out,) = _common.prepare_outputs(out)
     from glowfin.explore.tours import tour_events
 
     state = _Engine().get()
@@ -282,6 +291,9 @@ def tour(
         err.print(f"[red]{escape(message)}[/red]")
         raise typer.Exit(1)
     if json_out:
+        data["overview"] = display_citations(data["overview"])
+        for step in data["steps"]:
+            step["note"] = display_citations(step["note"])
         emit_json({**data, "notices": result["notices"], "usage": result["usage"]})
         return
     for notice in result["notices"]:
@@ -344,6 +356,16 @@ def _print_tour(data: dict[str, Any], link: Callable[[str, int], str]) -> None:
 # --- issue ---------------------------------------------------------------------------------------
 
 
+def _read_stdin() -> str:
+    """Read piped text, whatever its encoding."""
+    data = sys.stdin.buffer.read()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        text = data.decode("utf-16", errors="replace")
+    else:
+        text = data.decode("utf-8-sig", errors="replace")
+    return text
+
+
 @app.command(rich_help_panel=EXPLORE)
 def issue(
     issue: str = typer.Argument(
@@ -364,8 +386,6 @@ def issue(
     Uses the issue's stack traces, the names and files it mentions and its text, with no LLM.
     A link is fetched with the GitHub CLI when it is installed, else with GITHUB_TOKEN.
     """
-    import sys
-
     from glowfin.explore.issues import (
         IssueFetchError,
         fetch_issue,
@@ -379,7 +399,9 @@ def issue(
     if out is not None and out.suffix.lower() not in {".md", ".markdown"}:
         err.print("[red]Save it as .md (Markdown).[/red]")
         raise typer.Exit(2)
-    text = sys.stdin.read() if issue == "-" else issue
+    if out is not None and not json_out:
+        (out,) = _common.prepare_outputs(out)
+    text = _read_stdin() if issue == "-" else issue
     if not text.strip():
         err.print("[red]The issue is empty.[/red]")
         raise typer.Exit(2)
