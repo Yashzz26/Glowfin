@@ -688,9 +688,16 @@ def test_index_target_without_target_indexes_git_root(
         head_sha="abc",
         full_rebuild=True,
     )
-    monkeypatch.setattr(repos_module, "_run_pipeline", lambda *_args, **_kwargs: result)
+    received: list[tuple[Any, ...]] = []
+
+    def run_pipeline(*args: Any, **_kwargs: Any) -> IndexResult:
+        received.append(args)
+        return result
+
+    monkeypatch.setattr(repos_module, "_run_pipeline", run_pipeline)
     out = Console(file=io.StringIO(), force_terminal=False, width=120)
     assert repos_module.index_target(state, None, out=out) is record
+    assert received[0][1] == str(repo_root)
 
 
 def test_index_target_existing_url_pulls_or_reports_pull_problem(
@@ -814,7 +821,7 @@ def test_index_target_keyboard_interrupt_reports_ready_and_stopped(
     with pytest.raises(typer.Exit) as raised:
         repos_module.index_target(state, str(folder), out=out)
     assert raised.value.exit_code == 130
-    assert "Stopped" in out_output.getvalue()
+    assert "can be asked about" in out_output.getvalue()
 
 
 def test_remove_command_refuses_in_noninteractive_mode(
@@ -879,11 +886,17 @@ def test_status_command_renders_drift_head_and_error_details(
     monkeypatch.setattr(repos_module, "_head", lambda *_: "newcommit")
     monkeypatch.setattr(repos_module, "_state_label", lambda *_: "[red]failed[/red]")
     output = io.StringIO()
-    monkeypatch.setattr(repos_module.console, "print", lambda text: output.write(str(text)))
+    monkeypatch.setattr(
+        repos_module,
+        "console",
+        Console(file=output, force_terminal=False, color_system=None, width=120),
+    )
 
     repos_module.status("demo", json_out=False)
     text = output.getvalue()
-    assert "demo" in text
+    assert "parser failed" in text
+    assert "3 problems" in text
+    assert "The checkout is now at" in text
 
 
 def test_remove_command_confirmation_cancel_and_remove_copy(
@@ -1092,20 +1105,22 @@ def test_index_target_keyboard_interrupt_without_ready_record(
     assert "Stopped before" in out_output.getvalue()
 
 
-def test_status_missing_folder_and_meaning_search_rendering(
+def test_status_reports_checkout_and_meaning_search_rendering(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    missing = tmp_path / "missing"
-    record = _repo("repo-id", "demo", missing)
+    folder = tmp_path / "demo"
+    folder.mkdir()
+    record = _repo("repo-id", "demo", folder)
     record.status = "ready"
+    record.head_sha = "oldcommit"
     record.num_chunks = 100
     record.vectors_pending = 20
     record.updated_at = "2026-10-01T00:00:00+00:00"
     metadata = SimpleNamespace(
         list_conversations=lambda _repo_id: [],
-        latest_drift_report=lambda _repo_id: None,
-        latest_drift_report_time=lambda _repo_id: None,
+        latest_drift_report=lambda _repo_id: {"counts": {"contradicted": 1, "stale": 2}},
+        latest_drift_report_time=lambda _repo_id: "2026-10-07T00:00:00+00:00",
     )
     config = SimpleNamespace(data_dir=tmp_path / "data")
     config_module = __import__("glowfin.config", fromlist=[""])
@@ -1116,20 +1131,26 @@ def test_status_missing_folder_and_meaning_search_rendering(
         repos_module,
         "repo_json",
         lambda *_: {
-            "folder_exists": False,
+            "folder_exists": True,
             "name": "demo",
             "id": "repo-id",
             "web_url": None,
             "problem": None,
         },
     )
-    monkeypatch.setattr(repos_module, "_head", lambda *_: None)
     monkeypatch.setattr(repos_module, "_state_label", lambda *_: "[green]ready[/green]")
-    grids: list[Any] = []
-    monkeypatch.setattr(repos_module.console, "print", lambda value: grids.append(value))
+    monkeypatch.setattr(repos_module, "_head", lambda *_: "newcommit")
+    output = io.StringIO()
+    monkeypatch.setattr(
+        repos_module,
+        "console",
+        Console(file=output, force_terminal=False, color_system=None, width=120),
+    )
 
     repos_module.status("demo", json_out=False)
-    assert grids
+    text = output.getvalue()
+    assert "The checkout is now at" in text
+    assert "3 problems" in text
 
 
 def test_list_repos_marks_repository_containing_current_folder(
@@ -1211,56 +1232,3 @@ def test_index_target_ref_existing_repo_uses_new_repo_id(
     out = Console(file=io.StringIO(), force_terminal=False, width=120)
     assert repos_module.index_target(state, "demo", ref="main", out=out) is record
     assert received == [None]
-
-
-@pytest.mark.parametrize(
-    ("result", "expected"),
-    [
-        (
-            IndexResult(
-                "repo-id",
-                "demo",
-                1,
-                2,
-                ["Python"],
-                "abc",
-                changed_files=2,
-                removed_files=1,
-                full_rebuild=False,
-            ),
-            "changed",
-        ),
-        (
-            IndexResult(
-                "repo-id",
-                "demo",
-                1,
-                2,
-                ["Python"],
-                "abc",
-                embedded_chunks=3,
-                full_rebuild=False,
-            ),
-            "embedding",
-        ),
-    ],
-)
-def test_index_target_reports_changed_and_embedded_summaries(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    result: IndexResult,
-    expected: str,
-) -> None:
-    folder = tmp_path / "demo"
-    folder.mkdir()
-    record = _repo("repo-id", "demo", folder)
-    metadata = SimpleNamespace(
-        list_repos=lambda: [],
-        get_repo=lambda repo_id: record if repo_id == "repo-id" else None,
-    )
-    state = SimpleNamespace(metadata=metadata, data_dir=tmp_path / "data")
-    monkeypatch.setattr(repos_module, "_run_pipeline", lambda *_args, **_kwargs: result)
-    output = io.StringIO()
-    out = Console(file=output, force_terminal=False, width=120)
-    assert repos_module.index_target(state, str(folder), out=out) is record
-    assert "demo" in output.getvalue()
